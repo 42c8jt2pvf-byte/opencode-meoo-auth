@@ -14,7 +14,19 @@
   等逻辑由该项目的 `index.js` 移植而来，并适配 Magpie/OpenCode 的
   provider 插件契约（auth.loader / provider.models / methods）。
 
-## 2. magpie-community/plugins 的 opencode2.mjs 适配层
+## 2. makise2060/magpie-meoo-auth（网页 Cookie 每日签到参考）
+
+- 来源：https://github.com/makise2060/magpie-meoo-auth
+- 基线：commit `172c65e`
+- 许可证：MIT（版权归 makise2060 及其上游作者所有）
+- 使用方式：「绑定网页 Cookie」与每日签到（`auth.checkin`）的设计与实现
+  参考了该仓库 `index.mjs` 中的 Cookie 解析/校验（`normalizeCookieInput` /
+  `parseCookiePairs` / `hasRequiredWebCookies` / `verifyWebCookieIdentity`）、
+  `GET /api/mc/entitlement/init` 的签到语义、以及「按日幂等 / 今日已发」判定。
+  本包仅复用必要逻辑并适配本项目现有控制面契约，未合并整个仓库；未引入其
+  浏览器 Cookie 解密/CDP 采集部分。
+
+## 3. magpie-community/plugins 的 opencode2.mjs 适配层
 
 - 来源：https://github.com/magpie-community/plugins
   （`opencode-raccoon-auth` 包内同名字节）
@@ -24,4 +36,4 @@
   它把 1.x 插件（auth.methods / config / provider.models / auth.loader）
   适配成 OpenCode 2.x 的 {id, setup(ctx)} 形态。
 
-MIT 许可证全文见本包 LICENSE 与上述两个上游仓库。
+MIT 许可证全文见本包 LICENSE 与上述各上游仓库。

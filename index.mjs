@@ -39,6 +39,10 @@ const OAUTH_SCOPE = "cli.compat"
 const CALLBACK_PATH = "/oauth/callback"
 // 控制面要求 CLI 客户端标记（与 dsh-meoo-connect 同一套公开契约）。
 const CLI_HEADERS = { "x-meoo-client": "cli", "x-meoo-cli-version": "0.5.6" }
+// 网页会话（Cookie）走浏览器那一套：不带 Bearer、不带 CLI 头，只带 Cookie + 浏览器 UA。
+const WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+const REQUIRED_WEB_COOKIES = ["oneday_sid", "login_oneday_ticket"]
+const COOKIE_AUTH_ERROR_CODES = new Set(["NEED_LOGIN", "LOGIN_INVALID", "LOGIN_REQUIRED", "NOT_LOGIN", "UNAUTHORIZED"])
 
 const EARLY_MS = 60 * 1000
 const LEAD_MS = 5 * 60 * 1000
@@ -863,6 +867,250 @@ function manualKeySignIn() {
   }
 }
 
+// ---- 网页 Cookie（每日签到）与北京日 -------------------------------------------
+
+function uidOf(a) {
+  return String(a?.uid || a?.userId || a?.openid || "").trim()
+}
+
+/** 粘贴来的 Cookie 串：去掉可选 `Cookie:` 前缀与换行/引号，规范化成一个以 `; ` 分隔的串。 */
+function normalizeCookieInput(raw) {
+  let s = String(raw ?? "").trim()
+  s = s.replace(/^cookie:\s*/i, "").replace(/[\r\n]+/g, "; ").trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) s = s.slice(1, -1).trim()
+  return s
+}
+
+function parseCookiePairs(header) {
+  const map = new Map()
+  for (const part of normalizeCookieInput(header).split(";")) {
+    const idx = part.indexOf("=")
+    if (idx <= 0) continue
+    const name = part.slice(0, idx).trim()
+    const value = part.slice(idx + 1).trim()
+    if (name && value) map.set(name, value)
+  }
+  return map
+}
+
+function hasRequiredWebCookies(header) {
+  const pairs = parseCookiePairs(header)
+  return REQUIRED_WEB_COOKIES.every((k) => Boolean(pairs.get(k)))
+}
+
+/** 上游错误文本进 message 前：去 CR/LF 与控制字符、压成一个空格、限制长度。 */
+function cleanMessage(v) {
+  return String(v ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160)
+}
+
+/** 时间戳/日期串 → 北京日期 "YYYY-MM-DD"（无时区后缀的本地串本身即北京时）。 */
+function beijingDayOf(value = Date.now()) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? new Date(value + 8 * 3600_000).toISOString().slice(0, 10) : ""
+  }
+  const s = String(value ?? "").trim()
+  if (!s) return ""
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) && /^\d{4}-\d{2}-\d{2}[T ]/.test(s)) return s.slice(0, 10)
+  const ms = Date.parse(s)
+  return Number.isFinite(ms) ? new Date(ms + 8 * 3600_000).toISOString().slice(0, 10) : ""
+}
+
+/** 积分账本里有没有今天（北京日）的 DAILY_LOGIN 发放记录。 */
+function hasDailyLoginGrantToday(activeGrants, nowMs = Date.now()) {
+  const today = beijingDayOf(nowMs)
+  if (!today || !Array.isArray(activeGrants)) return false
+  for (const g of activeGrants) {
+    const type = String(g?.sourceType || g?.source || "").toUpperCase()
+    const name = String(g?.sourceTypeName || "")
+    if (type !== "DAILY_LOGIN" && !/每日登录/.test(name)) continue
+    const details = Array.isArray(g?.grantDetails) && g.grantDetails.length ? g.grantDetails : [g]
+    for (const d of details) {
+      if (beijingDayOf(d?.effectiveDate || d?.grantDate || d?.createdAt) === today) return true
+    }
+  }
+  return false
+}
+
+/** 用 Cookie 打 /api/v1/user/me 校验并解析 user_id（只带 Cookie/Referer/浏览器 UA）。 */
+async function verifyWebCookieIdentity(apiBase, cookie) {
+  const res = await fetch(`${apiBase}/api/v1/user/me`, {
+    headers: { accept: "application/json", cookie, referer: `${apiBase}/`, "user-agent": WEB_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  })
+  const text = await res.text().catch(() => "")
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {}
+  const code = String(json?.errCode ?? json?.error?.code ?? "")
+  if (res.status === 401 || res.status === 403 || COOKIE_AUTH_ERROR_CODES.has(code) || json?.data?.need_login === true) {
+    return { ok: false, expired: true, code: code || `HTTP ${res.status}` }
+  }
+  if (!res.ok || json?.success === false) {
+    return { ok: false, expired: false, code: code || `HTTP ${res.status}` }
+  }
+  const d = json?.data ?? json ?? {}
+  const userId = String(d?.user_id ?? d?.userId ?? d?.open_id ?? d?.id ?? "").trim()
+  const username = String(d?.username ?? d?.name ?? d?.nickname ?? "").trim()
+  if (!userId) return { ok: false, expired: true, code: "NO_USER_ID" }
+  return { ok: true, userId, username }
+}
+
+/**
+ * 官方「初始化 + 当日登录发放」一体 GET：/api/mc/entitlement/init。与官方前端同源，
+ * 用 Cookie 会话而非 Bearer（Bearer 已被真机证伪：返回 401 NEED_LOGIN）。返回结构化结果：
+ *   - 网络无应答：直接抛出（由调用方决定是否重试）；
+ *   - 会话失效（401/403/NEED_LOGIN）：{ expired: true }；
+ *   - HTTP/业务失败：{ outcome: "failed", message }；
+ *   - 真正发放（dailyLoginGranted=true）：{ outcome: "claimed", credit }（金额取实际值，不写死）；
+ *   - 今日已发（dailyLoginSkipReason === "ALREADY_GRANTED_TODAY"）：{ outcome: "done", message }；
+ *   - 无新发放且无已到账证据：{ outcome: "" }（调用方按 failed 提示「未确认到账」）。
+ */
+async function webInitEntitlement(base, webCookie) {
+  const res = await fetch(`${base}/api/mc/entitlement/init`, {
+    headers: { accept: "application/json", cookie: webCookie, referer: `${base}/`, "user-agent": WEB_USER_AGENT },
+    signal: AbortSignal.timeout(20_000),
+  })
+  const text = await res.text().catch(() => "")
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {}
+  const code = String(json?.errCode ?? json?.error?.code ?? "")
+  if (res.status === 401 || res.status === 403 || COOKIE_AUTH_ERROR_CODES.has(code) || json?.data?.need_login === true) {
+    return { expired: true }
+  }
+  if (!res.ok || json?.success === false) {
+    const msg = cleanMessage(json?.message ?? json?.error?.message ?? (res.status ? `HTTP ${res.status}` : "unknown error"))
+    return { outcome: "failed", message: `签到失败：${msg}` }
+  }
+  const d = json?.data ?? json ?? {}
+  if (d.dailyLoginGranted) {
+    const raw = Number(d.dailyLoginGrantAmount)
+    const credit = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+    const fmt = new Intl.NumberFormat("en-US")
+    if (credit > 0) return { outcome: "claimed", credit, message: `每日登录已到账 ${fmt.format(credit)} 积分` }
+    return { outcome: "failed", message: "签到接口回报已发放，但没有可识别的积分金额，请在 meoo.com 确认到账" }
+  }
+  // dailyLoginGranted === false：仅当明确标记「今日已发」才是 done，否则不伪报。
+  if (String(d.dailyLoginSkipReason ?? "") === "ALREADY_GRANTED_TODAY") {
+    return { outcome: "done", message: "今日每日登录积分已到账" }
+  }
+  return { outcome: "" }
+}
+
+/** 绑定网页 Cookie 的登录入口：只补充 webCookie，保留现有凭据，绝不覆盖别的账号。 */
+function bindCookieSignIn(ctx) {
+  return {
+    url: "",
+    instructions: "在浏览器打开 meoo.com → F12 → Network → 刷新页面 → 点任意 meoo.com 请求 → 复制 Request Headers 里的整行 Cookie，粘贴到下方；仅补充网页 Cookie，保留原 OAuth 凭据与项目 AK。",
+    method: "auto",
+    async callback(inputsOrCookie) {
+      try {
+        // 宿主把提示表单（key: webCookie）的答案对象传进来；也兼容直接传 Cookie 串。
+        const raw = typeof inputsOrCookie === "object" && inputsOrCookie !== null ? inputsOrCookie.webCookie : inputsOrCookie
+        const cookie = normalizeCookieInput(raw)
+        if (!hasRequiredWebCookies(cookie)) {
+          return { type: "failed", error: "Cookie 缺少必要字段：需同时包含 oneday_sid 与 login_oneday_ticket。请在 F12 → Network 复制发往 meoo.com 接口的 Request Headers 中的 Cookie 整行" }
+        }
+        const got = await ctx?.client?.auth?.get?.({ path: { id: PROVIDER_ID } }).catch(() => undefined)
+        const stored = (got && typeof got === "object" && "data" in got ? got.data : got) || null
+        if (!stored || typeof stored !== "object") {
+          return { type: "failed", error: "还没有已登录的 Meoo 账号：请先用浏览器授权登录一次，再绑定网页 Cookie" }
+        }
+        const apiBase = apiBaseOf(stored)
+        const ident = await verifyWebCookieIdentity(apiBase, cookie)
+        if (!ident.ok) {
+          return { type: "failed", error: `Cookie 无效或已过期（${ident.code || "NEED_LOGIN"}）：请刷新 meoo.com 重新登录并复制最新 Cookie` }
+        }
+        let existing = stored
+        let matchingUid = uidOf(existing)
+        if (!matchingUid && existing.access) {
+          const me = await fetchIdentity(ctx, existing).catch(() => null)
+          if (me?.user_id) {
+            matchingUid = String(me.user_id)
+            existing = { ...existing, userId: matchingUid }
+          }
+        }
+        if (!matchingUid) {
+          return { type: "failed", error: "当前账号没有可对应的 uid（userId/openid），无法安全绑定；请先重新浏览器授权登录以获取身份" }
+        }
+        if (matchingUid !== ident.userId) {
+          return { type: "failed", error: `Cookie 属于另一个账号（uid: ${ident.userId}），与当前已登录账号（uid: ${matchingUid}）不一致，不能覆盖绑定` }
+        }
+        // 宿主保存契约（host.js）：result 有 refresh → 存 type:oauth + 顶层字段（顶层 webCookie 保留）；
+        // 否则有 key → 只存 {type:'api', key, ...metadata}，顶层 webCookie 会丢。所以纯 AK 账号必须把
+        // Cookie 放进 metadata 才能活过宿主持久化；OAuth 账号继续用顶层 webCookie。
+        if (existing.type === "api" && !existing.access && !existing.refresh) {
+          const result = { type: "success", key: existing.key, metadata: { ...(existing.metadata ?? {}), webCookie: cookie } }
+          if (!result.accountId) result.accountId = ident.username || ident.userId || matchingUid
+          return result
+        }
+        // 保留现有账号全部字段（OAuth 的 access/refresh/serviceAk/projectUrlId/apiBase），仅新增顶层 webCookie
+        const { type: _t, ...base } = existing
+        const result = { type: "success", ...base, webCookie: cookie }
+        if (!result.accountId && !result.username && !result.userId && !result.openid && !result.uid) {
+          result.accountId = ident.username || ident.userId
+        }
+        return result
+      } catch (e) {
+        return { type: "failed", error: e?.message ?? String(e) }
+      }
+    },
+  }
+}
+
+/** 每日签到：有 webCookie 走 Cookie init，无 Cookie 按登录方式退到只读判定/不可用。 */
+async function checkinAccount(ctx, auth) {
+  if (!auth) return { outcome: "failed", message: "还没有连接 Meoo：请先在本插件用浏览器授权登录一次，再手动签到" }
+  // 宿主对 AK 账号只保留 key + metadata，所以 AK 绑定的 Cookie 在 metadata.webCookie 里。
+  const webCookie = normalizeCookieInput(auth.webCookie || auth.metadata?.webCookie || "")
+
+  if (webCookie) {
+    const r = await webInitEntitlement(apiBaseOf(auth), webCookie)
+    if (r.expired) {
+      return { outcome: "failed", message: "网页会话 Cookie 已失效（NEED_LOGIN），请重新「绑定网页 Cookie」后再签到" }
+    }
+    if (r.outcome) return r
+    return { outcome: "failed", message: "今日无新发放，未确认到账：请打开 meoo.com 确认" }
+  }
+
+  if (auth.type === "api") {
+    return { outcome: "ineligible", message: "手填的项目服务 AK 尚未绑定网页 Cookie，无法自动领取每日登录积分；请先「绑定网页 Cookie（每日登录）」后再签到" }
+  }
+  if (auth.type !== "oauth") {
+    return { outcome: "failed", message: "登录态类型未知，无法签到" }
+  }
+  const { a } = await currentAuth(ctx, auth)
+  // 只读判定今日是否已到账：仍未到账则提示绑定 Cookie（不代签、不伪报 done）。
+  const [ent, pts] = await Promise.all([
+    controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/entitlement").catch((e) => ({ error: e })),
+    controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/points").catch((e) => ({ error: e })),
+  ])
+  for (const r of [ent, pts]) {
+    const e = r?.error
+    if (!e) continue
+    if (e?.signIn === "expired") throw e
+    if (!(e && Number.isFinite(e.status))) throw e // 网络无应答 → 抛出
+  }
+  const entitlement = ent?.error ? null : ent
+  const points = pts?.error ? null : pts
+  const httpErr = cleanMessage(ent?.error?.message ?? "") || cleanMessage(pts?.error?.message ?? "")
+  if (httpErr && !entitlement && !points) {
+    return { outcome: "failed", message: `无法确认今日是否已到账：${httpErr}` }
+  }
+  if (entitlement?.dailyLoginGranted === true || hasDailyLoginGrantToday(points?.activeGrants)) {
+    return { outcome: "done", message: "今日每日登录积分已到账" }
+  }
+  return { outcome: "ineligible", message: "当前账号未绑定网页 Cookie，无法自动领取每日登录积分：请在本插件「绑定网页 Cookie（每日登录）」补充，或打开 meoo.com 完成每日登录" }
+}
+
 // ---- 插件出口 ---------------------------------------------------------------
 
 /**
@@ -1150,6 +1398,7 @@ export const MeooAuthPlugin = async ({ client }) => {
           ...(a.scope ? { scope: a.scope } : {}),
           ...(a.openid ? { openid: a.openid } : {}),
           ...(a.username ? { username: a.username } : {}),
+          ...(a.webCookie ? { webCookie: a.webCookie } : {}),
           ...(a.serviceAk ? { serviceAk: a.serviceAk, serviceAkProjectId: a.serviceAkProjectId, projectUrlId: a.projectUrlId, apiBase: a.apiBase } : {}),
         }
       },
@@ -1226,8 +1475,8 @@ export const MeooAuthPlugin = async ({ client }) => {
           }
         }
         if (frozen > 0) windows.push({ name: "冻结", display: `${fmt(frozen)} 积分`, aside: true })
-        // 官方「每日登录赠送积分」只做只读展示：额度来自套餐权益，是否到账由服务端在
-        // 正常登录时决定；插件不代签、不自动领取。
+        // 官方「每日登录赠送积分」额度只做只读展示（来自套餐权益 /account/entitlement）。
+        // 真正的每日签到走 auth.checkin（GET /api/mc/entitlement/init），这里不代领。
         const daily = dailyLoginOf(entitlement)
         if (daily) {
           const amount = daily.quota === -1 ? "不限" : `${fmt(daily.quota)} ${daily.unit}/日`
@@ -1241,6 +1490,11 @@ export const MeooAuthPlugin = async ({ client }) => {
           balance: `${fmt(left)} 积分`,
           windows,
         }
+      },
+      // 每日签到：有网页 Cookie 走官方 /api/mc/entitlement/init（Cookie 会话，非 Bearer）；
+      // 无 Cookie 按登录方式退到只读判定（OAuth）或不可用（手填 AK）。见 checkinAccount。
+      async checkin(getAuth) {
+        return await checkinAccount(ctx, await getAuth())
       },
       async loader(getAuth) {
         const auth = await getAuth()
@@ -1273,6 +1527,25 @@ export const MeooAuthPlugin = async ({ client }) => {
           type: "oauth",
           label: "Meoo 账号（浏览器授权，自动取项目 AK）",
           authorize: async () => browserSignIn(),
+        },
+        {
+          type: "oauth",
+          label: "绑定网页 Cookie（每日登录）",
+          prompts: [
+            {
+              type: "password",
+              key: "webCookie",
+              message: "在浏览器打开 meoo.com → F12 → Network → 刷新 → 复制任意接口 Request Headers 中的 Cookie 整行",
+              placeholder: "oneday_sid=…; login_oneday_ticket=…",
+            },
+          ],
+          authorize: async (inputs) => {
+            const session = bindCookieSignIn(ctx)
+            return {
+              ...session,
+              callback: async (code) => session.callback(inputs?.webCookie ? inputs : code),
+            }
+          },
         },
         {
           type: "oauth",
@@ -1317,6 +1590,17 @@ export const _internal = {
   apiBaseOf,
   gatewayBase,
   dailyLoginOf,
+  normalizeCookieInput,
+  parseCookiePairs,
+  hasRequiredWebCookies,
+  verifyWebCookieIdentity,
+  beijingDayOf,
+  hasDailyLoginGrantToday,
+  webInitEntitlement,
+  bindCookieSignIn,
+  checkinAccount,
+  uidOf,
+  cleanMessage,
   shrinkChatBody,
   gatewayFetch,
   bytesOf,
