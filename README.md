@@ -84,7 +84,22 @@ MEOO_EXTRA_MODELS=my-model-a,my-model-b
 
 接口没给批次明细时退回一条聚合窗口（分母 = 剩余 + 已用 + 冻结），免得卡片上只剩余额没有条；手填项目服务 AK 的登录读不到积分账户，卡片会说明要用浏览器授权。
 
-另有一条只读的「每日登录」窗口：展示 Meoo 官方「每日首次登录赠送积分」的额度（当前 2,000 积分/日，见 [订阅套餐&积分说明](https://docs.meoo.com/pricing.md)）；权益接口如果一并回了今日是否已发，就补一句「今日已到账」。插件**不代签、不自动领取**——每日赠送仍由你在 meoo.com 正常登录时由服务端发放。
+「每日登录」功能分两层：
+
+- **只读展示**：卡片上有一条「每日登录」窗口，展示套餐权益里「每日首次登录赠送积分」的额度（**按套餐分档：Free 500 / Lite 1000 / Pro 1500 / Max 2000 积分/日**，见 [订阅套餐&积分说明](https://docs.meoo.com/pricing.md)）。额度取自 `/account/entitlement` 的套餐权益，若该接口回了今日已发，就补一句「今日已到账」。
+- **每日签到**：自动领取**需要绑定 meoo.com 网页会话 Cookie**——纯 OAuth 的 Bearer 已被官方 `401 NEED_LOGIN` 证伪。账号绑定过网页 Cookie 后，插件用 `GET /api/mc/entitlement/init`（仅 `Cookie` + `Referer` + 浏览器 UA，绝不换成 Bearer）完成当日登录发放；`dailyLoginGranted: true` 表示这一发真正到账，到账金额取 `dailyLoginGrantAmount` 的实际值（不写死、按套餐权益），`false` 且服务端明确标记「今日已发」则视为今日已到账，其余情况不伪报成功。手填项目服务 AK 没有网页会话，需先绑定 Cookie 才能自动签到——AK 凭证的 Cookie 存在宿主记录的 `metadata.webCookie` 里（宿主对 AK 只保留 `key` + `metadata`）。
+
+### 绑定网页 Cookie（开启自动签到）
+
+绑定会把从浏览器复制的 meoo.com Cookie 补进**当前已登录账号**（只新增 `webCookie`，保留原 OAuth 凭据与项目 AK，绝不覆盖别的账号）：
+
+1. 用浏览器打开 meoo.com 并登录。
+2. 按 `F12` 打开开发者工具 → 切到 **Network** 标签。
+3. 刷新页面，点任意一个 `meoo.com` 请求 → 找到 **Request Headers**。
+4. 复制整行 `Cookie:`（需同时含 `oneday_sid` 与 `login_oneday_ticket`）。
+5. 回到 Magpie，用「绑定网页 Cookie（每日登录）」登录方式粘贴。
+
+Cookie 只保存在宿主的账号记录里（`plugin-auth.json` / `auth.json`），本插件不落地文件；可重复绑定以更新，Cookie 过期后按同样步骤重新绑定即可。绑定后，宿主每个北京日会自动调度签到（Magpie 的「自动签到」开关），也可手动点「Check in now」。
 
 ## 思考强度
 
@@ -105,12 +120,13 @@ opencode-meoo-auth
                         Magpie 的模型选择器 / OpenCode 的 provider 列表
 ```
 
-## 登录方式（三选一）
+## 登录方式
 
 | 方式 | 适合谁 | 要人工做什么 |
 | --- | --- | --- |
 | **浏览器授权**（PKCE，本机 loopback 自动收回调） | 大多数人 | 浏览器里点一次「授权」；身份、项目、云服务 AK 之后全自动 |
 | **复用本机登录态** | 已在用 dsh-meoo-connect 或 meoo-proxy 的人 | 无——只读 `$DSH_HOME/meoo/state.json` 或 `~/.meoo-proxy/config.json`，不会写这两个文件 |
+| **绑定网页 Cookie（每日登录）** | 想开每日自动签到的人 | F12 → Network 复制 meoo.com 请求头的整行 Cookie 粘贴；只补 `webCookie`，保留原凭据 |
 | **手填项目服务 AK** | 不想走 OAuth / 账号下多项目想精确指定的人 | 在 meoo.com 打开项目 → 云服务，复制 `meoo_project_service_v1.` 开头的 AK 粘贴；保存前会用网关 `/models` 校验一次 |
 
 自动链路的细节：
@@ -184,14 +200,14 @@ opencode auth login   # 选 Meoo
 
 - 凭证（token、AK）只存在宿主的账号记录里：Magpie 的 `plugin-auth.json`、OpenCode 的 `auth.json`。本插件自己不落地任何文件。
 - 「复用本机登录态」是严格只读的，不会写 dsh-meoo-connect / meoo-proxy 的文件，也不消耗它们的 refresh token 之外的东西（续期结果只写回 Magpie 自己的记录）。
-- 不代签：插件只读积分与套餐权益（`/account/points`、`/account/entitlement`），不模拟登录、不调用任何领取接口。
+- 每日签到走 `auth.checkin`，**依赖绑定过的 meoo.com 网页 Cookie**（`webCookie`）：用官方前端同一入口 `GET /api/mc/entitlement/init`（初始化 + 当日登录发放的一体 GET，服务端按日幂等），金额按账号权益、不写死。纯 OAuth 的 Bearer 已被官方 `401 NEED_LOGIN` 证伪，所以签到请求只带 `Cookie`/`Referer`/浏览器 UA、绝不换成 Bearer，也不会因网页 Cookie 失效去刷新 OAuth 凭据——两套凭证相互独立。Cookie 只存在宿主账号记录里，可重新绑定更新。积分与套餐权益的只读展示仍走 `/account/points`、`/account/entitlement`。
 - 调用消耗 Meoo 账号自身额度，插件不绕过任何计费；与 Meoo 官方无关联，是第三方集成。
 
 ## 开发
 
 ```bash
 node --check index.mjs && node --check opencode.mjs
-node --test test/offline.test.mjs   # 27 项：假 fetch + 假 client，含浏览器 PKCE loopback 全流程
+node --test test/offline.test.mjs   # 离线测试：假 fetch + 假 client，含浏览器 PKCE loopback 全流程与 Cookie 绑定/签到分支
 ```
 
 Windows 沙箱里跑测试要关掉测试隔离（沙箱禁命名管道，`spawn EPERM`）：

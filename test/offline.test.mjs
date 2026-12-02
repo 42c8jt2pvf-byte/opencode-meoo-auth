@@ -24,6 +24,13 @@ const {
   clientIdFor,
   isStale,
   dailyLoginOf,
+  normalizeCookieInput,
+  parseCookiePairs,
+  hasRequiredWebCookies,
+  verifyWebCookieIdentity,
+  beijingDayOf,
+  hasDailyLoginGrantToday,
+  bindCookieSignIn,
 } = _internal
 
 const GATEWAY = "https://gw.test/meoo/v1"
@@ -989,6 +996,307 @@ test("usage：api 账号（手填 AK）读不到积分，明确报错", async ()
     () => hooks.auth.usage(async () => ({ type: "api", key: "meoo_project_service_v1.x" })),
     /项目服务 AK/,
   )
+})
+
+// ---- 网页 Cookie 绑定与每日签到（checkin）--------------------------------------
+
+const WEB_COOKIE = "oneday_sid=abc123; login_oneday_ticket=xyz789"
+const OAUTH_ACCOUNT = {
+  type: "oauth", apiBase: "https://meoo.test", access: "acc-1", refresh: "ref-1",
+  expires: Date.now() + 3600_000, username: "Fishundersea", userId: "u1",
+  projectUrlId: "proj-a", serviceAk: "meoo_project_service_v1.cached", serviceAkProjectId: "proj-a",
+}
+const CHECKIN_AUTH = { type: "oauth", apiBase: "https://meoo.test", access: "acc-1", expires: Date.now() + 3600_000, webCookie: WEB_COOKIE }
+
+function clientWithAccount(account) {
+  const saved = []
+  return {
+    saved,
+    auth: {
+      async set(arg) {
+        saved.push({ id: arg?.path?.id, body: arg?.body })
+        return { data: true }
+      },
+      async get() {
+        return { data: account }
+      },
+    },
+  }
+}
+
+test("normalizeCookieInput/parseCookiePairs/hasRequiredWebCookies：去前缀换行、缺字段拒绝", () => {
+  assert.equal(normalizeCookieInput("Cookie: oneday_sid=a; login_oneday_ticket=b"), "oneday_sid=a; login_oneday_ticket=b")
+  assert.equal(normalizeCookieInput("oneday_sid=a\nlogin_oneday_ticket=b"), "oneday_sid=a; login_oneday_ticket=b")
+  assert.equal(normalizeCookieInput('"oneday_sid=a; login_oneday_ticket=b"'), "oneday_sid=a; login_oneday_ticket=b")
+  assert.deepEqual(Object.fromEntries(parseCookiePairs("oneday_sid=a; login_oneday_ticket=b; lang=zh")), { oneday_sid: "a", login_oneday_ticket: "b", lang: "zh" })
+  assert.equal(hasRequiredWebCookies("oneday_sid=a; login_oneday_ticket=b"), true)
+  assert.equal(hasRequiredWebCookies("oneday_sid=a"), false)
+  assert.equal(hasRequiredWebCookies(""), false)
+})
+
+test("verifyWebCookieIdentity：Cookie + Referer + UA 校验并解析 user_id；401 视为过期", async () => {
+  await withFetch(async (mock) => {
+    const r = await verifyWebCookieIdentity("https://meoo.test", WEB_COOKIE)
+    assert.deepEqual(r, { ok: true, userId: "u1", username: "Fishundersea" })
+    const call = mock.calls[0]
+    assert.equal(call.url, "https://meoo.test/api/v1/user/me")
+    assert.equal(call.init.headers.cookie, WEB_COOKIE)
+    assert.equal(call.init.headers.referer, "https://meoo.test/")
+    assert.match(call.init.headers["user-agent"], /Chrome\//)
+    assert.equal(call.init.headers.authorization, undefined)
+  }, [[/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u1", username: "Fishundersea" } })]])
+
+  await withFetch(async () => {
+    const r = await verifyWebCookieIdentity("https://meoo.test", WEB_COOKIE)
+    assert.equal(r.ok, false)
+    assert.equal(r.expired, true)
+  }, [[/\/api\/v1\/user\/me/, () => json({ errCode: "NEED_LOGIN" }, 401)]])
+})
+
+test("bindCookieSignIn：绑定成功保留 OAuth 字段、仅新增 webCookie", async () => {
+  await withFetch(async (mock) => {
+    const m = bindCookieSignIn({ client: clientWithAccount(OAUTH_ACCOUNT) })
+    assert.equal(m.method, "auto")
+    const r = await m.callback("Cookie: oneday_sid=abc123; login_oneday_ticket=xyz789")
+    assert.equal(r.type, "success", JSON.stringify(r))
+    assert.equal(r.access, "acc-1")
+    assert.equal(r.refresh, "ref-1")
+    assert.equal(r.serviceAk, "meoo_project_service_v1.cached")
+    assert.equal(r.projectUrlId, "proj-a")
+    assert.equal(r.apiBase, "https://meoo.test")
+    assert.equal(r.userId, "u1")
+    assert.equal(r.webCookie, WEB_COOKIE)
+    assert.equal(mock.calls.length, 1) // 已有 userId，不再取 identity
+  }, [[/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u1", username: "Fishundersea" } })]])
+})
+
+test("bindCookieSignIn：AK 账号绑定后 Cookie 进 metadata（宿主只存 key+metadata）", async () => {
+  const akAccount = { type: "api", key: "meoo_project_service_v1.abc", userId: "u1" }
+  await withFetch(async () => {
+    const r = await bindCookieSignIn({ client: clientWithAccount(akAccount) }).callback(WEB_COOKIE)
+    assert.equal(r.type, "success", JSON.stringify(r))
+    assert.equal(r.key, "meoo_project_service_v1.abc")
+    assert.equal(r.webCookie, undefined) // 顶层 webCookie 会被宿主丢弃，不能依赖它
+    assert.equal(r.metadata?.webCookie, WEB_COOKIE)
+    // 模拟 host.js 保存分支：无 refresh 有 key → {type:'api', key, ...metadata}
+    const saved = { type: "api", key: r.key, metadata: r.metadata }
+    assert.equal(saved.metadata.webCookie, WEB_COOKIE)
+  }, [[/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u1" } })]])
+})
+
+test("checkin：AK 账号带 metadata.webCookie → 走 Cookie init 签到，不是 ineligible", async () => {
+  process.env.MEOO_MAIN_SITE_URL = "https://meoo.test"
+  try {
+    const { hooks } = await plugin(fakeClient())
+    const akWithCookie = { type: "api", key: "meoo_project_service_v1.abc", metadata: { webCookie: WEB_COOKIE } }
+    await withFetch(async (mock) => {
+      const r = await hooks.auth.checkin(async () => akWithCookie)
+      assert.equal(r.outcome, "claimed")
+      assert.equal(r.credit, 500)
+      const call = mock.calls[0]
+      assert.equal(call.url, "https://meoo.test/api/mc/entitlement/init") // AK 无 apiBase → 主站
+      assert.equal(call.init.headers.cookie, WEB_COOKIE)
+    }, [[/\/api\/mc\/entitlement\/init/, () => json({ data: { dailyLoginGranted: true, dailyLoginGrantAmount: 500 } })]])
+  } finally {
+    delete process.env.MEOO_MAIN_SITE_URL
+  }
+})
+
+test("绑定方式入口：prompts 表单 + authorize(inputs) + 无参 callback（宿主契约）", async () => {
+  const client = clientWithAccount(OAUTH_ACCOUNT)
+  const { hooks } = await plugin(client)
+  const method = hooks.auth.methods.find((m) => typeof m.label === "string" && m.label.includes("绑定网页 Cookie"))
+  assert.ok(method, "methods 里应有「绑定网页 Cookie」入口")
+  assert.equal(method.type, "oauth")
+  assert.equal(method.prompts[0].key, "webCookie")
+  await withFetch(async () => {
+    const session = await method.authorize({ webCookie: WEB_COOKIE })
+    assert.equal(session.method, "auto")
+    const r = await session.callback() // 宿主对 auto 方式无参调用
+    assert.equal(r.type, "success", JSON.stringify(r))
+    assert.equal(r.webCookie, WEB_COOKIE)
+  }, [[/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u1", username: "Fishundersea" } })]])
+})
+
+test("bindCookieSignIn：账号缺 uid 时走 OAuth identity 补齐再匹配", async () => {
+  const noUid = { type: "oauth", apiBase: "https://meoo.test", access: "acc-1", refresh: "ref-1", expires: Date.now() + 3600_000 }
+  await withFetch(async (mock) => {
+    const r = await bindCookieSignIn({ client: clientWithAccount(noUid) }).callback(WEB_COOKIE)
+    assert.equal(r.type, "success", JSON.stringify(r))
+    assert.equal(r.userId, "u1")
+    assert.equal(r.webCookie, WEB_COOKIE)
+    assert.ok(mock.calls.some((c) => c.url.includes("/account/identity")))
+  }, [
+    [/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u1" } })],
+    [/\/account\/identity/, () => json({ data: { user_id: "u1", name: "Fishundersea" } })],
+  ])
+})
+
+test("bindCookieSignIn：uid 不匹配 / 缺字段 / 无现有账号都返回 failed，不覆盖", async () => {
+  await withFetch(async () => {
+    const r = await bindCookieSignIn({ client: clientWithAccount(OAUTH_ACCOUNT) }).callback(WEB_COOKIE)
+    assert.equal(r.type, "failed")
+    assert.match(r.error, /不一致/)
+  }, [[/\/api\/v1\/user\/me/, () => json({ data: { user_id: "u9" } })]])
+
+  await withFetch(async (mock) => {
+    const r = await bindCookieSignIn({ client: clientWithAccount(OAUTH_ACCOUNT) }).callback("foo=bar")
+    assert.equal(r.type, "failed")
+    assert.match(r.error, /缺少必要字段/)
+    assert.equal(mock.calls.length, 0)
+  }, [])
+
+  await withFetch(async () => {
+    const r = await bindCookieSignIn({ client: clientWithAccount(undefined) }).callback(WEB_COOKIE)
+    assert.equal(r.type, "failed")
+    assert.match(r.error, /还没有已登录的 Meoo 账号/)
+  }, [])
+})
+
+test("checkin：有 Cookie → claimed 500，走 Cookie 会话（无 Bearer/CLI 头），credit 取实际金额", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async (mock) => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "claimed")
+    assert.equal(r.credit, 500)
+    assert.equal(r.message, "每日登录已到账 500 积分")
+    const call = mock.calls[0]
+    assert.equal(call.url, "https://meoo.test/api/mc/entitlement/init")
+    assert.equal(call.init.headers.cookie, WEB_COOKIE)
+    assert.equal(call.init.headers.referer, "https://meoo.test/")
+    assert.match(call.init.headers["user-agent"], /Chrome\//)
+    assert.equal(call.init.headers.authorization, undefined) // Cookie 绝不换成 Bearer
+    assert.equal(call.init.headers["x-meoo-client"], undefined)
+    assert.equal(mock.calls.length, 1)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ data: { dailyLoginGranted: true, dailyLoginGrantAmount: 500 } })]])
+})
+
+test("checkin：另一档非 500 金额（2000）证明未写死金额", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "claimed")
+    assert.equal(r.credit, 2000)
+    assert.equal(r.message, "每日登录已到账 2,000 积分")
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ data: { dailyLoginGranted: true, dailyLoginGrantAmount: 2000 } })]])
+})
+
+test("checkin：dailyLoginGranted:false + skip=ALREADY_GRANTED_TODAY → done", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "done")
+    assert.equal(r.credit, undefined)
+    assert.match(r.message, /今日每日登录积分已到账/)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ data: { dailyLoginGranted: false, dailyLoginSkipReason: "ALREADY_GRANTED_TODAY" } })]])
+})
+
+test("checkin：dailyLoginGranted:false 且无已到账证据 → failed，不伪报 done", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "failed")
+    assert.match(r.message, /今日无新发放，未确认到账/)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ data: { dailyLoginGranted: false } })]])
+})
+
+test("checkin：Cookie 失效（401 NEED_LOGIN）→ failed 提示重新绑定，不触发 OAuth 续期", async () => {
+  const client = fakeClient()
+  const { hooks } = await plugin(client)
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "ref-stale", expires: Date.now() - 1000, webCookie: WEB_COOKIE }
+  await withFetch(async (mock) => {
+    const r = await hooks.auth.checkin(async () => auth)
+    assert.equal(r.outcome, "failed")
+    assert.match(r.message, /已失效/)
+    assert.match(r.message, /绑定网页 Cookie/)
+    assert.equal(mock.calls.some((c) => c.url.includes("/oauth/token")), false) // 两套凭证独立，不去换 OAuth 票
+    assert.equal(mock.calls.length, 1)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ errCode: "NEED_LOGIN" }, 401)]])
+})
+
+test("checkin：无 Cookie 时 api 账号与未登录都是零网络", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async (mock) => {
+    const api = await hooks.auth.checkin(async () => ({ type: "api", key: "meoo_project_service_v1.k" }))
+    assert.equal(api.outcome, "ineligible")
+    assert.equal(mock.calls.length, 0)
+
+    const none = await hooks.auth.checkin(async () => undefined)
+    assert.equal(none.outcome, "failed")
+    assert.match(none.message, /还没有连接 Meoo/)
+    assert.equal(mock.calls.length, 0)
+  }, [])
+})
+
+test("checkin：无 Cookie 的 OAuth 账号按权益/积分判今日已到账 → done，否则 ineligible", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const oauth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-1", refresh: "ref-1", expires: Date.now() + 3600_000, username: "Fishundersea" }
+
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => oauth)
+    assert.equal(r.outcome, "done")
+    assert.match(r.message, /今日每日登录积分已到账/)
+  }, [
+    [/\/account\/entitlement/, () => json({ data: { dailyLoginGranted: true } })],
+    [/\/account\/points/, () => json({ data: { account: { availableBalance: 1 }, activeGrants: [] } })],
+  ])
+
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => oauth)
+    assert.equal(r.outcome, "ineligible")
+    assert.match(r.message, /绑定网页 Cookie/)
+  }, [
+    [/\/account\/entitlement/, () => json({ data: { benefits: [] } })],
+    [/\/account\/points/, () => json({ data: { account: { availableBalance: 1 }, activeGrants: [] } })],
+  ])
+})
+
+test("checkin：HTTP 200 业务错误（success:false）→ failed 带上游错误", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "failed")
+    assert.match(r.message, /签到失败/)
+    assert.match(r.message, /今日已签到/)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ success: false, errCode: "E", message: "今日已签到" })]])
+})
+
+test("checkin：网络无应答 → 抛出", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    await assert.rejects(() => hooks.auth.checkin(async () => CHECKIN_AUTH), /network down/)
+  }, [[/\/api\/mc\/entitlement\/init/, () => {
+    throw new TypeError("network down")
+  }]])
+})
+
+test("checkin：无 Cookie 的 OAuth 登录态已死 → signIn 'expired' 原样抛出", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const dead = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "", expires: Date.now() - 1000 }
+  await withFetch(async (mock) => {
+    await assert.rejects(() => hooks.auth.checkin(async () => dead), (e) => e.signIn === "expired")
+    assert.equal(mock.calls.length, 0)
+  }, [])
+})
+
+test("checkin：上游错误文本进入 message 前去除 CR/LF/控制字符并限长", async () => {
+  const { hooks } = await plugin(fakeClient())
+  await withFetch(async () => {
+    const r = await hooks.auth.checkin(async () => CHECKIN_AUTH)
+    assert.equal(r.outcome, "failed")
+    assert.doesNotMatch(r.message, /[\r\n\t]|[\u0000-\u001f\u007f]/)
+    assert.ok(r.message.length <= 200)
+  }, [[/\/api\/mc\/entitlement\/init/, () => json({ message: "boom\r\nwith\u0000ctrl\u0007 " + "x".repeat(500) }, 500)]])
+})
+
+test("refresh：续期后保留 webCookie（Cookie 是独立凭证，不能随续期丢掉）", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "ref-refresh", expires: Date.now() - 1000, webCookie: WEB_COOKIE }
+  await withFetch(async () => {
+    const next = await hooks.auth.refresh(auth)
+    assert.equal(next.access, "acc-1")
+    assert.equal(next.webCookie, WEB_COOKIE)
+  }, [[/\/oauth\/token/, () => json(OK_TOKEN)]])
 })
 
 // ---- 浏览器 PKCE 登录（loopback 回调全流程，回调用真实 fetch 打本机端口）----------
