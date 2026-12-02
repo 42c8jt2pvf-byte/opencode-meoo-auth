@@ -1396,6 +1396,7 @@ export const MeooAuthPlugin = async ({ client }) => {
           refresh: a.refresh,
           expires: a.expires,
           ...(a.scope ? { scope: a.scope } : {}),
+          ...(a.userId ? { userId: a.userId } : {}),
           ...(a.openid ? { openid: a.openid } : {}),
           ...(a.username ? { username: a.username } : {}),
           ...(a.webCookie ? { webCookie: a.webCookie } : {}),

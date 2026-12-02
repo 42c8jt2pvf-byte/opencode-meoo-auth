@@ -1289,12 +1289,13 @@ test("checkin：上游错误文本进入 message 前去除 CR/LF/控制字符并
   }, [[/\/api\/mc\/entitlement\/init/, () => json({ message: "boom\r\nwith\u0000ctrl\u0007 " + "x".repeat(500) }, 500)]])
 })
 
-test("refresh：续期后保留 webCookie（Cookie 是独立凭证，不能随续期丢掉）", async () => {
+test("refresh：续期后保留 webCookie 与 userId（Cookie 与身份标识不能随续期丢掉）", async () => {
   const { hooks } = await plugin(fakeClient())
-  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "ref-refresh", expires: Date.now() - 1000, webCookie: WEB_COOKIE }
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "ref-refresh", expires: Date.now() - 1000, userId: "u1", webCookie: WEB_COOKIE }
   await withFetch(async () => {
     const next = await hooks.auth.refresh(auth)
     assert.equal(next.access, "acc-1")
+    assert.equal(next.userId, "u1")
     assert.equal(next.webCookie, WEB_COOKIE)
   }, [[/\/oauth\/token/, () => json(OK_TOKEN)]])
 })
